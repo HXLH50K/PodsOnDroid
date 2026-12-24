@@ -51,8 +51,9 @@ object DeviceCardHook {
             if (HostReflection.call(info, "getDeviceType") != "third_headset" ||
                 Looper.myLooper() != Looper.getMainLooper()) return@intercept chain.proceed()
             val id = HostReflection.call(info, "getId") as String
+            val hostContext = SystemUiContext.resolve(context)
             if (!registered) {
-                SystemUiContext.resolve(context).registerReceiver(receiver,
+                hostContext.registerReceiver(receiver,
                     IntentFilter(HyperPodsAction.ACTION_PODS_MAC_RECEIVED), null, handler,
                     Context.RECEIVER_EXPORTED)
                 registered = true
@@ -61,9 +62,10 @@ object DeviceCardHook {
             lateinit var timeout: Runnable
             pendingClicks[request] = { mac ->
                 handler.removeCallbacks(timeout)
+                val matched = id.equals(mac, ignoreCase = true)
                 try {
-                    if (mac == id) {
-                        context.startActivity(Intent("com.hxlh50k.pods.action.show_headphone_panel")
+                    if (matched) {
+                        hostContext.startActivity(Intent("com.hxlh50k.pods.action.show_headphone_panel")
                             .setPackage(BuildConfig.APPLICATION_ID).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         panelController?.let { HostReflection.call(it, "exitOrHide") }
                     } else {
@@ -71,7 +73,7 @@ object DeviceCardHook {
                     }
                 } catch (error: Throwable) {
                     Log.e("Art_Chen", "Unable to open headset controls", error)
-                    if (mac == id) runCatching { original.invoke(instance, context) }
+                    if (matched) runCatching { original.invoke(instance, context) }
                         .onFailure { Log.e("Art_Chen", "Unable to restore the original device-card click", it) }
                 }
             }
@@ -81,7 +83,7 @@ object DeviceCardHook {
                     pendingClicks.remove(request)
                     return@intercept chain.proceed()
                 }
-                HyperPodsBroadcasts.send(context, Intent(HyperPodsAction.ACTION_GET_PODS_MAC)
+                HyperPodsBroadcasts.send(hostContext, Intent(HyperPodsAction.ACTION_GET_PODS_MAC)
                     .putExtra("request_id", request), HyperPodsBroadcasts.BLUETOOTH)
             } catch (error: Throwable) {
                 handler.removeCallbacks(timeout)
@@ -90,6 +92,20 @@ object DeviceCardHook {
                 return@intercept chain.proceed()
             }
             null
+        }
+        // ART speed AOT can inline the short final performClicked method directly into deviceClick.
+        deoptimizeClickCallers(framework, classLoader)
+    }
+
+    internal fun deoptimizeClickCallers(framework: XposedInterface, classLoader: ClassLoader) {
+        installHook("device-card click deoptimization") {
+            val controller = Class.forName(
+                "miui.systemui.devicecenter.DeviceCenterController", false, classLoader)
+            HostReflection.methods(controller, "deviceClick").forEach { method ->
+                if (!framework.deoptimize(method)) {
+                    Log.w("Art_Chen", "Unable to deoptimize ${controller.name}.${method.name}")
+                }
+            }
         }
     }
 }
