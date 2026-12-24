@@ -14,6 +14,7 @@ import android.widget.ImageView
 import io.github.libxposed.api.XposedInterface
 import moe.chenxy.hyperpods.BuildConfig
 import moe.chenxy.hyperpods.utils.AirPodsModels
+import moe.chenxy.hyperpods.utils.DeviceCardArtwork
 import moe.chenxy.hyperpods.utils.HostReflection
 import moe.chenxy.hyperpods.utils.HyperPodsBroadcasts
 import moe.chenxy.hyperpods.utils.SystemUiContext
@@ -83,7 +84,7 @@ internal object DeviceCardArtworkHook {
                             try {
                                 val resources = context.packageManager.getResourcesForApplication(BuildConfig.APPLICATION_ID)
                                 weakImages.mapNotNull { it.get() }.forEach { image ->
-                                    val drawable = resources.getDrawable(model.budsRes, null)
+                                    val drawable = DeviceCardArtwork.load(resources, model) ?: return@forEach
                                     owned[image] = Artwork(image.imageTintList, image.colorFilter)
                                     image.imageTintList = null
                                     image.clearColorFilter()
