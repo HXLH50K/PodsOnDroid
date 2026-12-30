@@ -1,19 +1,27 @@
 package moe.chenxy.hyperpods
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.os.Bundle
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.*
+import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.delay
 import moe.chenxy.hyperpods.ui.AppTheme
 import moe.chenxy.hyperpods.ui.components.*
@@ -23,10 +31,24 @@ import java.util.function.Consumer
 
 class HeadphonePanelActivity : ComponentActivity() {
     private var blurListener: Consumer<Boolean>? = null
+    private var panelBackground: GradientDrawable? = null
+    private var blurEnabled = false
+    private var dismissing = false
+    private var dismissAnimator: ValueAnimator? = null
+    private var lastPanelBlurPx = -1
+    private var lastBehindBlurPx = -1
+    private var lastDimAmount = -1f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Suppress the system close transition so our in-window fade/scale exit does not cut or double-animate.
+        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
         setFinishOnTouchOutside(true)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                dismissPanel(animated = true)
+            }
+        })
         val metrics = windowManager.currentWindowMetrics
         val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
@@ -45,17 +67,131 @@ class HeadphonePanelActivity : ComponentActivity() {
         setContent { AppTheme(colorMode = 2) { Panel(this, size.maxHeightDp) } }
     }
 
-    private fun applyGlass(enabled: Boolean) {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (dismissing && !isFinishing && !isDestroyed) {
+            cancelDismissAnimation()
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean =
+        if (dismissing) true else super.dispatchTouchEvent(ev)
+
+    override fun finish() {
+        dismissPanel(animated = true)
+    }
+
+    internal fun dismissPanel(animated: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (dismissing) {
+            if (!animated) finishImmediately()
+            return
+        }
+        val decorView = window.decorView
+        val shouldAnimate = HeadphonePanelMotion.shouldAnimateExit(
+            animated = animated,
+            animatorsEnabled = ValueAnimator.areAnimatorsEnabled(),
+            windowVisible = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && decorView.isAttachedToWindow,
+            hasWindowSize = decorView.width > 0 && decorView.height > 0,
+        )
+        if (!shouldAnimate) {
+            finishImmediately()
+            return
+        }
+        dismissing = true
+        decorView.pivotX = decorView.width / 2f
+        decorView.pivotY = decorView.height / 2f
         val density = resources.displayMetrics.density
-        window.setBackgroundDrawable(GradientDrawable().apply {
+        dismissAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = HeadphonePanelMotion.EXIT_DURATION_MS
+            interpolator = PathInterpolator(0.3f, 0f, 0.4f, 1f)
+            addUpdateListener { animator ->
+                val progress = animator.animatedValue as Float
+                applyExitFrame(HeadphonePanelMotion.exitFrame(progress, blurEnabled, density))
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    dismissAnimator = null
+                    if (!cancelled) finishImmediately()
+                }
+            })
+            start()
+        }
+    }
+
+    internal fun finishImmediately() {
+        dismissAnimator?.cancel()
+        dismissAnimator = null
+        dismissing = true
+        if (!isFinishing) super.finish()
+    }
+
+    private fun cancelDismissAnimation() {
+        dismissAnimator?.cancel()
+        dismissAnimator = null
+        dismissing = false
+        val decorView = window.decorView
+        decorView.resetPivot()
+        decorView.alpha = 1f
+        decorView.scaleX = 1f
+        decorView.scaleY = 1f
+        applyGlass(blurEnabled)
+    }
+
+    private fun applyExitFrame(frame: HeadphonePanelMotion.Frame) {
+        val decorView = window.decorView
+        decorView.alpha = frame.alpha
+        decorView.scaleX = frame.scale
+        decorView.scaleY = frame.scale
+        if (lastPanelBlurPx != frame.panelBlurRadiusPx) {
+            lastPanelBlurPx = frame.panelBlurRadiusPx
+            window.setBackgroundBlurRadius(frame.panelBlurRadiusPx)
+        }
+        // Fade only DecorView's BackgroundBlurDrawable layer so panelBackground is not double-faded by decorView.alpha.
+        setBlurLayerAlpha(frame.panelBlurAlpha)
+        if (lastBehindBlurPx != frame.behindBlurRadiusPx || lastDimAmount != frame.dimAmount) {
+            lastBehindBlurPx = frame.behindBlurRadiusPx
+            lastDimAmount = frame.dimAmount
+            window.attributes = window.attributes.apply {
+                blurBehindRadius = frame.behindBlurRadiusPx
+                dimAmount = frame.dimAmount
+            }
+        }
+    }
+
+    private fun setBlurLayerAlpha(alpha: Int) {
+        val background = window.decorView.background as? LayerDrawable ?: return
+        if (background.numberOfLayers < 2) return
+        val blurLayer = background.getDrawable(0)
+        if (blurLayer !== panelBackground) blurLayer.alpha = alpha
+    }
+
+    private fun applyGlass(enabled: Boolean) {
+        blurEnabled = enabled
+        if (dismissing) return
+        val density = resources.displayMetrics.density
+        val resting = HeadphonePanelMotion.restingFrame(enabled, density)
+        val background = GradientDrawable().apply {
             cornerRadius = 40 * density
             setColor(if (enabled) Color.argb(105, 112, 112, 120) else Color.rgb(66, 66, 72))
             setStroke(density.toInt().coerceAtLeast(1), Color.argb(66, 255, 255, 255))
-        })
-        window.setBackgroundBlurRadius(if (enabled) (72 * density).toInt() else 0)
+        }
+        panelBackground = background
+        window.setBackgroundDrawable(background)
+        lastPanelBlurPx = resting.panelBlurRadiusPx
+        lastBehindBlurPx = resting.behindBlurRadiusPx
+        lastDimAmount = resting.dimAmount
+        window.setBackgroundBlurRadius(resting.panelBlurRadiusPx)
+        setBlurLayerAlpha(resting.panelBlurAlpha)
         window.attributes = window.attributes.apply {
-            blurBehindRadius = if (enabled) (24 * density).toInt() else 0
-            dimAmount = if (enabled) .22f else .48f
+            blurBehindRadius = resting.behindBlurRadiusPx
+            dimAmount = resting.dimAmount
         }
         Log.i("PODS-Panel", if (enabled) "Native window blur enabled" else
             "Cross-window blur unavailable; using readable opaque panel")
@@ -63,10 +199,12 @@ class HeadphonePanelActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations) finish()
+        if (!isChangingConfigurations) finishImmediately()
     }
 
     override fun onDestroy() {
+        dismissAnimator?.cancel()
+        dismissAnimator = null
         blurListener?.let(windowManager::removeCrossWindowBlurEnabledListener)
         blurListener = null
         super.onDestroy()
@@ -93,7 +231,7 @@ private fun Panel(activity: HeadphonePanelActivity, maxHeightDp: Float) {
                             intent, "device_info", AACPManager.Companion.AirPodsInformation::class.java)
                         name = intent.getStringExtra("device_name")
                     }
-                    HyperPodsAction.ACTION_PODS_DISCONNECTED -> activity.finish()
+                    HyperPodsAction.ACTION_PODS_DISCONNECTED -> activity.dismissPanel(animated = true)
                     HyperPodsAction.ACTION_PODS_BATTERY_CHANGED ->
                         HyperPodsBroadcasts.readParcelable(intent, "status", BatteryParams::class.java)?.let { battery = it }
                     HyperPodsAction.ACTION_PODS_DIAGNOSTICS -> {
@@ -153,8 +291,8 @@ private fun Panel(activity: HeadphonePanelActivity, maxHeightDp: Float) {
         onMore = {
             activity.startActivity(Intent(activity, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
-            activity.finish()
+            activity.finishImmediately()
         },
-        onClose = activity::finish,
+        onClose = { activity.dismissPanel(animated = true) },
     )
 }
