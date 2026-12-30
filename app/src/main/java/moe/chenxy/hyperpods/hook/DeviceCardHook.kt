@@ -16,15 +16,30 @@ import moe.chenxy.hyperpods.utils.data.HyperPodsAction
 import java.util.UUID
 
 object DeviceCardHook {
+    private data class MacReply(
+        val mac: String?,
+        val modelNumber: String?,
+        val deviceName: String?,
+        val systemUiPanel: Boolean,
+    )
+
     fun install(framework: XposedInterface, classLoader: ClassLoader) {
         val handler = Handler(Looper.getMainLooper())
-        val pendingClicks = mutableMapOf<String, (String?) -> Unit>()
+        val pendingClicks = mutableMapOf<String, (MacReply?) -> Unit>()
+        var activePanel: SystemUiHeadphonePanel? = null
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 context ?: return
                 if (!HyperPodsBroadcasts.isTrusted(context, this, HyperPodsBroadcasts.BLUETOOTH)) return
                 val request = intent?.getStringExtra("request_id") ?: return
-                pendingClicks.remove(request)?.invoke(intent.getStringExtra("mac"))
+                pendingClicks.remove(request)?.invoke(
+                    MacReply(
+                        mac = intent.getStringExtra("mac"),
+                        modelNumber = intent.getStringExtra("model_number"),
+                        deviceName = intent.getStringExtra("device_name"),
+                        systemUiPanel = intent.getBooleanExtra("system_ui_panel", false),
+                    ),
+                )
             }
         }
         var registered = false
@@ -36,6 +51,14 @@ object DeviceCardHook {
                     val result = chain.proceed()
                     panelController = chain.thisObject
                     result
+                }
+            }
+            listOf("exitOrHide", "onDestroy").forEach { methodName ->
+                runCatching { HostReflection.methods(panel, methodName) }.getOrNull().orEmpty().forEach { method ->
+                    framework.intercept(method) { chain ->
+                        handler.post { activePanel?.dismissPanel(animated = false) }
+                        chain.proceed()
+                    }
                 }
             }
         }
@@ -60,14 +83,42 @@ object DeviceCardHook {
             }
             val request = UUID.randomUUID().toString()
             lateinit var timeout: Runnable
-            pendingClicks[request] = { mac ->
+            pendingClicks[request] = { reply ->
                 handler.removeCallbacks(timeout)
-                val matched = id.equals(mac, ignoreCase = true)
+                val matched = id.equals(reply?.mac, ignoreCase = true)
                 try {
                     if (matched) {
-                        hostContext.startActivity(Intent("com.hxlh50k.pods.action.show_headphone_panel")
-                            .setPackage(BuildConfig.APPLICATION_ID).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        panelController?.let { HostReflection.call(it, "exitOrHide") }
+                        val shownInSystemUi = reply?.systemUiPanel == true && runCatching {
+                            activePanel?.dismissPanel(animated = false)
+                            val podsResources = hostContext.createPackageContext(BuildConfig.APPLICATION_ID, 0).resources
+                            lateinit var overlay: SystemUiHeadphonePanel
+                            overlay = SystemUiHeadphonePanel(
+                                hostContext = hostContext,
+                                podsResources = podsResources,
+                                initialName = reply.deviceName,
+                                initialModelNumber = reply.modelNumber,
+                                onCollapseControlCenter = {
+                                    panelController?.let { controller ->
+                                        runCatching { HostReflection.call(controller, "exitOrHide") }
+                                            .onFailure { Log.w("Art_Chen", "Unable to collapse Control Center", it) }
+                                    }
+                                },
+                                onClosed = {
+                                    if (activePanel === overlay) activePanel = null
+                                },
+                            )
+                            activePanel = overlay
+                            overlay.showPanel()
+                        }.onFailure {
+                            activePanel?.dismissPanel(animated = false)
+                            activePanel = null
+                            Log.w("Art_Chen", "SystemUI overlay unavailable; falling back to panel activity", it)
+                        }.isSuccess
+                        if (!shownInSystemUi) {
+                            hostContext.startActivity(Intent("com.hxlh50k.pods.action.show_headphone_panel")
+                                .setPackage(BuildConfig.APPLICATION_ID).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            panelController?.let { HostReflection.call(it, "exitOrHide") }
+                        }
                     } else {
                         original.invoke(instance, context)
                     }

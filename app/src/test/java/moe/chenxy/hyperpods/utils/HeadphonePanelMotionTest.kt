@@ -22,6 +22,31 @@ class HeadphonePanelMotionTest {
         assertEquals(.48f, opaque.dimAmount, .0001f)
     }
 
+    @Test fun enterFadesScalesAndRampsBlurToRestingFrame() {
+        val start = HeadphonePanelMotion.enterFrame(0f, blurEnabled = true, density = 3f)
+        val mid = HeadphonePanelMotion.enterFrame(.5f, blurEnabled = true, density = 3f)
+        val end = HeadphonePanelMotion.enterFrame(1f, blurEnabled = true, density = 3f)
+        val resting = HeadphonePanelMotion.restingFrame(blurEnabled = true, density = 3f)
+
+        assertEquals(0f, start.alpha, .0001f)
+        assertEquals(HeadphonePanelMotion.ENTER_START_SCALE, start.scale, .0001f)
+        assertEquals(0, start.panelBlurAlpha)
+        assertEquals(0, start.panelBlurRadiusPx)
+        assertEquals(0, start.behindBlurRadiusPx)
+        assertEquals(0f, start.dimAmount, .0001f)
+
+        assertTrue(mid.alpha in 0f..1f && mid.scale in start.scale..end.scale)
+        assertTrue(mid.panelBlurRadiusPx in 1 until resting.panelBlurRadiusPx)
+        assertTrue(mid.behindBlurRadiusPx in 1 until resting.behindBlurRadiusPx)
+        assertEquals(resting, end)
+
+        assertEquals(
+            HeadphonePanelMotion.restingFrame(blurEnabled = false, density = 3f),
+            HeadphonePanelMotion.enterFrame(1f, blurEnabled = false, density = 3f),
+        )
+        assertEquals(0, HeadphonePanelMotion.enterFrame(.5f, blurEnabled = false, density = 3f).panelBlurRadiusPx)
+    }
+
     @Test fun exitFadesScalesAndClearsPanelBlurBeforeFadeCompletes() {
         val start = HeadphonePanelMotion.exitFrame(0f, blurEnabled = true, density = 2.75f)
         val early = HeadphonePanelMotion.exitFrame(.35f, blurEnabled = true, density = 2.75f)

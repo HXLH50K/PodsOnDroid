@@ -66,6 +66,7 @@ import kotlin.experimental.or
 object L2CAPController {
     private var systemIntegrations = SystemIntegrations.current
     private const val TAG = "HyperPods-L2CAPController"
+    private const val SYSTEM_UI_PANEL_LEASE_MS = 5 * 60_000L
 
     // Basic Object
     private var socket: BluetoothSocket? = null
@@ -74,6 +75,7 @@ object L2CAPController {
     private val audioManager: AudioManager?
         get() = mContext?.getSystemService(AudioManager::class.java)
     private var appSettingsRevision = 0L
+    private var systemUiPanelActiveUntil = 0L
 
     private var aacpManager: AACPManager? = null
     private var customEqConnectionId = ""
@@ -321,30 +323,68 @@ object L2CAPController {
         }
     }
 
+    private fun systemUiPanelActive(): Boolean =
+        systemUiPanelActiveUntil > SystemClock.elapsedRealtime()
+
+    private fun renewSystemUiPanelLease() {
+        systemUiPanelActiveUntil = SystemClock.elapsedRealtime() + SYSTEM_UI_PANEL_LEASE_MS
+    }
+
+    private fun sendPanelBroadcast(build: () -> Intent) {
+        HyperPodsBroadcasts.send(mContext, build())
+        if (systemUiPanelActive()) {
+            HyperPodsBroadcasts.send(mContext, build(), HyperPodsBroadcasts.SYSTEM_UI)
+        }
+    }
+
     private val broadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(p0: Context?, p1: Intent?) {
             val context = p0 ?: return
             val intent = p1 ?: return
+            val action = intent.action ?: return
             // Protected system broadcast; re-read state instead of trusting extras.
-            if (intent.action == TelephonyManager.ACTION_PHONE_STATE_CHANGED) {
+            if (action == TelephonyManager.ACTION_PHONE_STATE_CHANGED) {
                 synchronized(this@L2CAPController) {
                     if (phoneInCall()) headPreview.stop("interrupted")
                 }
                 return
             }
-            val sender = if (intent.action == HyperPodsAction.ACTION_GET_PODS_MAC)
-                HyperPodsBroadcasts.SYSTEM_UI else BuildConfig.APPLICATION_ID
-            if (!HyperPodsBroadcasts.isTrusted(context, this, sender)) return
-            if (intent.action == HyperPodsAction.ACTION_GET_PODS_MAC) {
+            val fromSystemUi = when (action) {
+                HyperPodsAction.ACTION_GET_PODS_MAC,
+                HyperPodsAction.ACTION_PODS_PANEL_CLOSED -> {
+                    if (!HyperPodsBroadcasts.isTrusted(context, this, HyperPodsBroadcasts.SYSTEM_UI)) return
+                    true
+                }
+                HyperPodsAction.ACTION_PODS_UI_INIT,
+                HyperPodsAction.ACTION_ANC_SELECT -> {
+                    val systemUi = HyperPodsBroadcasts.isTrusted(context, this, HyperPodsBroadcasts.SYSTEM_UI)
+                    if (!systemUi && !HyperPodsBroadcasts.isTrusted(context, this, BuildConfig.APPLICATION_ID)) return
+                    systemUi
+                }
+                else -> {
+                    if (!HyperPodsBroadcasts.isTrusted(context, this, BuildConfig.APPLICATION_ID)) return
+                    false
+                }
+            }
+            if (action == HyperPodsAction.ACTION_GET_PODS_MAC) {
                 if (mContext == null || aacpManager == null) return
                 Intent(HyperPodsAction.ACTION_PODS_MAC_RECEIVED).apply {
                     this.putExtra("mac", mDevice.address)
                     this.putExtra("model_number", currentPodsInfo?.modelNumber)
+                    this.putExtra("device_name", currentPodsInfo?.name?.takeIf { it.isNotBlank() } ?: mDevice.alias ?: mDevice.name)
+                    this.putExtra("system_ui_panel", true)
                     this.putExtra("request_id", intent.getStringExtra("request_id"))
                     this.addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                     HyperPodsBroadcasts.send(context, this, HyperPodsBroadcasts.SYSTEM_UI)
                     return
                 }
+            }
+            if (action == HyperPodsAction.ACTION_PODS_PANEL_CLOSED) {
+                synchronized(this@L2CAPController) { systemUiPanelActiveUntil = 0L }
+                return
+            }
+            if (fromSystemUi && (action == HyperPodsAction.ACTION_PODS_UI_INIT || action == HyperPodsAction.ACTION_ANC_SELECT)) {
+                synchronized(this@L2CAPController) { renewSystemUiPanelLease() }
             }
             handleUIEvent(intent)
         }
@@ -373,11 +413,11 @@ object L2CAPController {
     }
 
     private fun changeUIBatteryStatus(status: BatteryParams) {
-        Intent(HyperPodsAction.ACTION_PODS_BATTERY_CHANGED).apply {
-            this.putExtra("status", status)
-            this.`package` = BuildConfig.APPLICATION_ID
-            this.addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-            HyperPodsBroadcasts.send(mContext, this)
+        sendPanelBroadcast {
+            Intent(HyperPodsAction.ACTION_PODS_BATTERY_CHANGED).apply {
+                this.putExtra("status", status)
+                this.addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+            }
         }
     }
 
@@ -529,10 +569,11 @@ object L2CAPController {
     }
 
     private fun sendConnectedStatus() {
-        Intent(HyperPodsAction.ACTION_PODS_CONNECTED).apply {
-            putExtra("device_info", currentPodsInfo)
-            putExtra("device_name", mDevice.alias ?: mDevice.name)
-            HyperPodsBroadcasts.send(mContext, this)
+        sendPanelBroadcast {
+            Intent(HyperPodsAction.ACTION_PODS_CONNECTED).apply {
+                putExtra("device_info", currentPodsInfo)
+                putExtra("device_name", mDevice.alias ?: mDevice.name)
+            }
         }
         sendSettingsState()
     }
@@ -557,12 +598,13 @@ object L2CAPController {
             return
         }
         lastSettingsState = state
-        Intent(HyperPodsAction.ACTION_PODS_SETTINGS_STATE).apply {
-            putExtra("settings", Bundle().apply { values.forEach { (key, value) -> putInt(key, value) } })
-            putStringArrayListExtra("pending", ArrayList(pending))
-            putStringArrayListExtra("unconfirmed", ArrayList(unconfirmed))
-            putExtra(CustomEqState.EXTRA, eq)
-            HyperPodsBroadcasts.send(mContext, this)
+        sendPanelBroadcast {
+            Intent(HyperPodsAction.ACTION_PODS_SETTINGS_STATE).apply {
+                putExtra("settings", Bundle().apply { values.forEach { (key, value) -> putInt(key, value) } })
+                putStringArrayListExtra("pending", ArrayList(pending))
+                putStringArrayListExtra("unconfirmed", ArrayList(unconfirmed))
+                putExtra(CustomEqState.EXTRA, eq)
+            }
         }
         sendDiagnostics()
     }
@@ -636,9 +678,10 @@ object L2CAPController {
         val unchanged = previous != null && snapshot.keySet().orEmpty().all { snapshot.get(it) == previous.get(it) }
         if (!force && unchanged) return
         lastDiagnostics = snapshot
-        Intent(HyperPodsAction.ACTION_PODS_DIAGNOSTICS).apply {
-            putExtra("diagnostics", snapshot)
-            HyperPodsBroadcasts.send(mContext, this)
+        sendPanelBroadcast {
+            Intent(HyperPodsAction.ACTION_PODS_DIAGNOSTICS).apply {
+                putExtra("diagnostics", Bundle(snapshot))
+            }
         }
         if (lastStatusFailure.isEmpty()) lastRecordedFailure = ""
         else if (lastStatusFailure != lastRecordedFailure) {
@@ -682,12 +725,13 @@ object L2CAPController {
         lastSettingKey = key
         lastSettingStatus = status
         recordEvent("setting", status, key)
-        Intent(HyperPodsAction.ACTION_PODS_SETTING_RESULT).apply {
-            putExtra("key", key)
-            putExtra("success", success)
-            putExtra("pending", pending)
-            putExtra("status", status)
-            HyperPodsBroadcasts.send(mContext, this)
+        sendPanelBroadcast {
+            Intent(HyperPodsAction.ACTION_PODS_SETTING_RESULT).apply {
+                putExtra("key", key)
+                putExtra("success", success)
+                putExtra("pending", pending)
+                putExtra("status", status)
+            }
         }
         sendSettingsState()
         if (status == "write_failed" || status == "timeout")
@@ -1369,6 +1413,7 @@ object L2CAPController {
             this.addAction(HyperPodsAction.ACTION_PODS_UI_INIT)
             this.addAction(HyperPodsAction.ACTION_EAR_DETECTION_SWITCH_CHANGED)
             this.addAction(HyperPodsAction.ACTION_GET_PODS_MAC)
+            this.addAction(HyperPodsAction.ACTION_PODS_PANEL_CLOSED)
             this.addAction(HyperPodsAction.ACTION_PODS_SETTINGS_CHANGED)
             this.addAction(HyperPodsAction.ACTION_PODS_CUSTOM_EQ_CHANGED)
             this.addAction(HyperPodsAction.ACTION_PODS_RENAME)
@@ -1678,12 +1723,19 @@ object L2CAPController {
         socket?.let { runCatching { it.close() } }
         socket = null
 
+        val notifySystemUi = systemUiPanelActive()
+        systemUiPanelActiveUntil = 0L
         mContext?.let {
             runCatching { stopRoutesScan() }
             systemIntegrations.cancelBattery(it, device)
-            Intent(HyperPodsAction.ACTION_PODS_DISCONNECTED).apply {
-                putExtra("initialization_failed", lastStatusFailure.isNotEmpty())
-                HyperPodsBroadcasts.send(it, this)
+            val buildDisconnected = {
+                Intent(HyperPodsAction.ACTION_PODS_DISCONNECTED).apply {
+                    putExtra("initialization_failed", lastStatusFailure.isNotEmpty())
+                }
+            }
+            HyperPodsBroadcasts.send(it, buildDisconnected())
+            if (notifySystemUi) {
+                HyperPodsBroadcasts.send(it, buildDisconnected(), HyperPodsBroadcasts.SYSTEM_UI)
             }
             runCatching { it.unregisterReceiver(broadcastReceiver) }
         }

@@ -166,13 +166,7 @@ private fun BatteryColumn(params: PodBatteryParams?, ear: Byte?, image: Int, tit
 }
 
 /** A2DP can be connected while the independent control channel is still unavailable. */
-fun dashboardConnectionStatus(diagnostics: Bundle?): Int = when {
-    diagnostics == null -> R.string.diagnostics_audio_no_control_report
-    diagnostics.getString("connection") == "failed" -> R.string.diagnostics_audio_control_failed
-    diagnostics.getBoolean("ready") -> R.string.dashboard_connected
-    diagnostics.getString("connection") == "disconnected" -> R.string.diagnostics_no_session
-    else -> R.string.diagnostics_audio_syncing
-}
+fun dashboardConnectionStatus(diagnostics: Bundle?): Int = StatusFreshness.connectionStatus(diagnostics)
 
 @Composable
 private fun IconBattery(available: Boolean, charging: Boolean) {
